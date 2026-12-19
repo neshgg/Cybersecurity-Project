@@ -1,0 +1,94 @@
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+RANDOM_STATE = 42
+
+# 1. Load datasets
+train_df = pd.read_csv("UNSW_NB15_training-set.csv", low_memory=False)
+test_df = pd.read_csv("UNSW_NB15_testing-set.csv", low_memory=False)
+
+train_df.columns = train_df.columns.astype(str).str.strip().str.lower()
+test_df.columns = test_df.columns.astype(str).str.strip().str.lower()
+
+# 2. Separate target and drop non-feature / leakage columns
+y_train = train_df["label"].astype("int8")
+y_test = test_df["label"].astype("int8")
+
+excluded = [c for c in ["label", "attack_cat", "id"] if c in train_df.columns]
+features = [c for c in train_df.columns if c not in excluded]
+
+X_train = train_df[features].replace([np.inf, -np.inf], np.nan)
+X_test = test_df[features].replace([np.inf, -np.inf], np.nan)
+
+# 3. Identify numeric and categorical columns
+num_cols = X_train.select_dtypes(include=["number"]).columns.tolist()
+cat_cols = X_train.select_dtypes(exclude=["number"]).columns.tolist()
+
+# 4. Build preprocessing pipeline
+preprocessor = ColumnTransformer([
+    ("num", Pipeline([
+        ("imp", SimpleImputer(strategy="median")),
+        ("sc", StandardScaler()),
+    ]), num_cols),
+    ("cat", Pipeline([
+        ("imp", SimpleImputer(strategy="most_frequent")),
+        ("ohe", OneHotEncoder(handle_unknown="ignore")),
+    ]), cat_cols),
+])
+
+# 5. Train Random Forest
+rf_pipe = Pipeline([
+    ("prep", preprocessor),
+    ("clf", RandomForestClassifier(
+        n_estimators=100,
+        random_state=RANDOM_STATE,
+        class_weight="balanced",
+        n_jobs=-1,
+    )),
+])
+rf_pipe.fit(X_train, y_train)
+rf_pred = rf_pipe.predict(X_test)
+rf_prob = rf_pipe.predict_proba(X_test)[:, 1]
+
+# 6. Train Logistic Regression baseline
+lr_pipe = Pipeline([
+    ("prep", preprocessor),
+    ("clf", LogisticRegression(
+        max_iter=1000,
+        random_state=RANDOM_STATE,
+        class_weight="balanced",
+    )),
+])
+lr_pipe.fit(X_train, y_train)
+lr_pred = lr_pipe.predict(X_test)
+lr_prob = lr_pipe.predict_proba(X_test)[:, 1]
+
+# 7. Evaluate both models
+for name, pred, prob in [
+    ("Random Forest", rf_pred, rf_prob),
+    ("Logistic Regression", lr_pred, lr_prob),
+]:
+    tn, fp, fn, tp = confusion_matrix(y_test, pred, labels=[0, 1]).ravel()
+    fpr = fp / (fp + tn)
+    print(f"=== {name} ===")
+    print(f"TN={tn}, FP={fp}, FN={fn}, TP={tp}")
+    print(f"Accuracy:  {accuracy_score(y_test, pred):.4f}")
+    print(f"Precision: {precision_score(y_test, pred):.4f}")
+    print(f"Recall:    {recall_score(y_test, pred):.4f}")
+    print(f"F1-Score:  {f1_score(y_test, pred):.4f}")
+    print(f"FPR:       {fpr:.4f}")
+    print(f"ROC-AUC:   {roc_auc_score(y_test, prob):.4f}\n")
