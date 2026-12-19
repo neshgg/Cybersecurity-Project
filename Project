@@ -17,16 +17,19 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 RANDOM_STATE = 42
 
-# 1. Load datasets
+# Load datasets
 train_df = pd.read_csv("UNSW_NB15_training-set.csv", low_memory=False)
 test_df = pd.read_csv("UNSW_NB15_testing-set.csv", low_memory=False)
 
 train_df.columns = train_df.columns.astype(str).str.strip().str.lower()
 test_df.columns = test_df.columns.astype(str).str.strip().str.lower()
 
-# 2. Separate target and drop non-feature / leakage columns
+# Separate target and drop non-feature columns
 y_train = train_df["label"].astype("int8")
 y_test = test_df["label"].astype("int8")
+
+# Change 2: keep attack categories aside so we can check recall per attack type later without leaking them into training
+test_attack_cats = test_df["attack_cat"].reset_index(drop=True)
 
 excluded = [c for c in ["label", "attack_cat", "id"] if c in train_df.columns]
 features = [c for c in train_df.columns if c not in excluded]
@@ -34,11 +37,11 @@ features = [c for c in train_df.columns if c not in excluded]
 X_train = train_df[features].replace([np.inf, -np.inf], np.nan)
 X_test = test_df[features].replace([np.inf, -np.inf], np.nan)
 
-# 3. Identify numeric and categorical columns
+# Identify numeric and categorical columns
 num_cols = X_train.select_dtypes(include=["number"]).columns.tolist()
 cat_cols = X_train.select_dtypes(exclude=["number"]).columns.tolist()
 
-# 4. Build preprocessing pipeline
+# Build preprocessing pipeline
 preprocessor = ColumnTransformer([
     ("num", Pipeline([
         ("imp", SimpleImputer(strategy="median")),
@@ -50,7 +53,7 @@ preprocessor = ColumnTransformer([
     ]), cat_cols),
 ])
 
-# 5. Train Random Forest
+# Train Random Forest
 rf_pipe = Pipeline([
     ("prep", preprocessor),
     ("clf", RandomForestClassifier(
@@ -64,7 +67,7 @@ rf_pipe.fit(X_train, y_train)
 rf_pred = rf_pipe.predict(X_test)
 rf_prob = rf_pipe.predict_proba(X_test)[:, 1]
 
-# 6. Train Logistic Regression baseline
+# Train Logistic Regression baseline
 lr_pipe = Pipeline([
     ("prep", preprocessor),
     ("clf", LogisticRegression(
@@ -77,7 +80,7 @@ lr_pipe.fit(X_train, y_train)
 lr_pred = lr_pipe.predict(X_test)
 lr_prob = lr_pipe.predict_proba(X_test)[:, 1]
 
-# 7. Evaluate both models
+# Evaluate both models at the default 0.50 threshold
 for name, pred, prob in [
     ("Random Forest", rf_pred, rf_prob),
     ("Logistic Regression", lr_pred, lr_prob),
@@ -92,3 +95,52 @@ for name, pred, prob in [
     print(f"F1-Score:  {f1_score(y_test, pred):.4f}")
     print(f"FPR:       {fpr:.4f}")
     print(f"ROC-AUC:   {roc_auc_score(y_test, prob):.4f}\n")
+
+# Change 1: test different probability thresholds to see the trade-off between catching attacks and false alarms
+thresh_rows = []
+for tau in [0.30, 0.50, 0.60, 0.70, 0.80, 0.85, 0.90]:
+    preds_t = (rf_prob >= tau).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_test, preds_t, labels=[0, 1]).ravel()
+    thresh_rows.append({
+        "threshold": tau,
+        "precision": round(precision_score(y_test, preds_t), 4),
+        "recall": round(recall_score(y_test, preds_t), 4),
+        "f1": round(f1_score(y_test, preds_t), 4),
+        "fpr": round(fp / (fp + tn), 4),
+        "fn_missed": fn,
+        "fp_alarms": fp,
+    })
+print("=== Random Forest Threshold Sensitivity ===")
+print(pd.DataFrame(thresh_rows).to_string(index=False), "\n")
+
+# Change 2: break down recall by attack type to compare 0.50 against a stricter 0.80 threshold
+cat_eval = pd.DataFrame({
+    "attack_cat": test_attack_cats,
+    "y_true": y_test.reset_index(drop=True),
+    "pred_050": (rf_prob >= 0.50).astype(int),
+    "pred_080": (rf_prob >= 0.80).astype(int),
+})
+cat_summary = (
+    cat_eval[cat_eval["y_true"] == 1]
+    .groupby("attack_cat")
+    .agg(
+        total=("y_true", "count"),
+        recall_050=("pred_050", "mean"),
+        recall_080=("pred_080", "mean"),
+    )
+    .sort_values("total", ascending=False)
+)
+print("=== Per-Attack Family Detection Recall ===")
+print(cat_summary.to_string(), "\n")
+
+# Change 3: map risk scores to actions so we only auto-block high-confidence traffic and send the rest for review
+def evaluate_ips_policy(score: float) -> str:
+    if score >= 0.85:
+        return "BLOCK_AND_ISOLATE"
+    elif score >= 0.60:
+        return "ALERT_SOC_TRIAGE"
+    return "ALLOW"
+
+ips_actions = pd.Series(rf_prob).apply(evaluate_ips_policy)
+print("=== IPS Policy Action Distribution ===")
+print(ips_actions.value_counts().to_string())
