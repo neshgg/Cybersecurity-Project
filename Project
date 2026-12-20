@@ -1,36 +1,54 @@
+from pathlib import Path
 import joblib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import seaborn as sns
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
     accuracy_score,
     confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 RANDOM_STATE = 42
 
-# Load datasets
-train_df = pd.read_csv("UNSW_NB15_training-set.csv", low_memory=False)
-test_df = pd.read_csv("UNSW_NB15_testing-set.csv", low_memory=False)
+# Change 6: load CSVs safely and double-check that labels are only 0 or 1 with no missing values
+def load_partition(filename):
+    for path in [Path(filename), Path("data") / filename]:
+        if path.exists():
+            df = pd.read_csv(path, low_memory=False)
+            df.columns = df.columns.astype(str).str.strip().str.lower()
+            return df
+    raise FileNotFoundError(f"Could not find {filename}")
 
-train_df.columns = train_df.columns.astype(str).str.strip().str.lower()
-test_df.columns = test_df.columns.astype(str).str.strip().str.lower()
+def validate_binary_labels(series, split_name):
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.isna().any() or not set(numeric.unique()).issubset({0, 1}):
+        raise ValueError(f"Invalid labels found in {split_name} split")
+    return numeric.astype("int8")
 
-# Separate target and drop non-feature columns
-y_train = train_df["label"].astype("int8")
-y_test = test_df["label"].astype("int8")
+train_df = load_partition("UNSW_NB15_training-set.csv")
+test_df = load_partition("UNSW_NB15_testing-set.csv")
+
+y_train = validate_binary_labels(train_df["label"], "training")
+y_test = validate_binary_labels(test_df["label"], "testing")
 
 # Change 2: keep attack categories aside so we can check recall per attack type later without leaking them into training
 test_attack_cats = test_df["attack_cat"].reset_index(drop=True)
+
+# Change 7: keep record IDs aside for the SOC alert table later
+test_record_ids = test_df["id"].reset_index(drop=True) if "id" in test_df.columns else pd.Series(test_df.index, name="id")
 
 excluded = [c for c in ["label", "attack_cat", "id"] if c in train_df.columns]
 features = [c for c in train_df.columns if c not in excluded]
@@ -139,7 +157,7 @@ print("=== Per-Attack Family Detection Recall ===")
 print(cat_summary.to_string(), "\n")
 
 # Change 3: map risk scores to actions so we only auto-block high-confidence traffic and send the rest for review
-def evaluate_ips_policy(score: float) -> str:
+def evaluate_ips_policy(score):
     if score >= 0.85:
         return "BLOCK_AND_ISOLATE"
     elif score >= 0.60:
@@ -148,4 +166,69 @@ def evaluate_ips_policy(score: float) -> str:
 
 ips_actions = pd.Series(rf_prob).apply(evaluate_ips_policy)
 print("=== IPS Policy Action Distribution ===")
-print(ips_actions.value_counts().to_string())
+print(ips_actions.value_counts().to_string(), "\n")
+
+# Change 7: build a sorted SOC alert table with severity levels so analysts can review the top risks first
+soc_alerts = pd.DataFrame({
+    "record_id": test_record_ids,
+    "true_label": y_test.reset_index(drop=True).map({0: "NORMAL", 1: "ATTACK"}),
+    "attack_family": test_attack_cats,
+    "attack_score": np.round(rf_prob, 4),
+    "policy_action": ips_actions,
+    "severity": pd.cut(rf_prob, bins=[-0.001, 0.60, 0.85, 1.001], labels=["LOW", "MEDIUM", "HIGH"]),
+})
+top_alerts = soc_alerts[soc_alerts["policy_action"] != "ALLOW"].sort_values("attack_score", ascending=False)
+print("=== Top 10 Priority SOC Alerts ===")
+print(top_alerts.head(10).to_string(index=False), "\n")
+
+# Change 8: save confusion matrix and ROC/threshold plots for Section 3.4 of the report
+sns.set_theme(style="whitegrid", font_scale=1.05)
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
+for ax, name, preds in [
+    (axes[0], "Logistic Regression", lr_pred),
+    (axes[1], "Random Forest", rf_pred),
+]:
+    cm = confusion_matrix(y_test, preds, labels=[0, 1])
+    ConfusionMatrixDisplay(cm, display_labels=["NORMAL", "ATTACK"]).plot(
+        ax=ax, cmap="Blues", colorbar=False, values_format="d"
+    )
+    ax.grid(False)
+    ax.set_title(name, fontweight="bold")
+plt.suptitle("Figure 3.4a: UNSW-NB15 Held-Out Confusion Matrices (n = 82,332)", fontweight="bold", y=1.02)
+plt.tight_layout()
+plt.savefig("fig_3_4a_confusion_matrices.png", dpi=300, bbox_inches="tight")
+plt.close()
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+for name, probs, style in [
+    ("Random Forest", rf_prob, "-"),
+    ("Logistic Regression", lr_prob, "--"),
+]:
+    fpr_c, tpr_c, _ = roc_curve(y_test, probs)
+    axes[0].plot(fpr_c, tpr_c, linestyle=style, lw=2.2, label=f"{name} (AUC = {roc_auc_score(y_test, probs):.4f})")
+axes[0].plot([0, 1], [0, 1], "k:", label="Random Baseline (AUC = 0.50)")
+axes[0].set(xlabel="False Positive Rate (FPR)", ylabel="True Positive Rate (Recall)", title="ROC Curve Comparison")
+axes[0].legend(loc="lower right")
+
+fine_t = np.linspace(0.10, 0.95, 86)
+rec_l, prec_l, fpr_l = [], [], []
+for t in fine_t:
+    p = (rf_prob >= t).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_test, p, labels=[0, 1]).ravel()
+    rec_l.append(tp / (tp + fn))
+    prec_l.append(tp / (tp + fp))
+    fpr_l.append(fp / (fp + tn))
+
+axes[1].plot(fine_t, rec_l, lw=2.2, label="Attack Recall (TPR)")
+axes[1].plot(fine_t, prec_l, lw=2.2, label="Attack Precision")
+axes[1].plot(fine_t, fpr_l, lw=2.2, linestyle="--", color="crimson", label="False Positive Rate (FPR)")
+axes[1].axvline(0.50, color="grey", linestyle=":", label="Default Threshold (0.50)")
+axes[1].axvline(0.85, color="black", linestyle="-.", label="IPS Block Threshold (0.85)")
+axes[1].set(xlabel="Decision Threshold", ylabel="Metric Score", title="Random Forest Threshold Sensitivity")
+axes[1].legend(loc="center left", fontsize=9)
+
+plt.suptitle("Figure 3.4b: Classifier Discrimination and Operational Threshold Tuning", fontweight="bold", y=1.02)
+plt.tight_layout()
+plt.savefig("fig_3_4b_threshold_roc.png", dpi=300, bbox_inches="tight")
+plt.close()

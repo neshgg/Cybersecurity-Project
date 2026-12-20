@@ -1,0 +1,4 @@
+# Ignore large datasets and saved ML models
+*.csv
+*.joblib
+*.pkl
