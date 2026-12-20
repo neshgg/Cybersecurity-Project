@@ -1,3 +1,4 @@
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -41,21 +42,22 @@ X_test = test_df[features].replace([np.inf, -np.inf], np.nan)
 num_cols = X_train.select_dtypes(include=["number"]).columns.tolist()
 cat_cols = X_train.select_dtypes(exclude=["number"]).columns.tolist()
 
-# Build preprocessing pipeline
-preprocessor = ColumnTransformer([
-    ("num", Pipeline([
-        ("imp", SimpleImputer(strategy="median")),
-        ("sc", StandardScaler()),
-    ]), num_cols),
-    ("cat", Pipeline([
-        ("imp", SimpleImputer(strategy="most_frequent")),
-        ("ohe", OneHotEncoder(handle_unknown="ignore")),
-    ]), cat_cols),
-])
+# Change 4: use a function so each model gets its own separate preprocessor instead of sharing one
+def create_preprocessor():
+    return ColumnTransformer([
+        ("num", Pipeline([
+            ("imp", SimpleImputer(strategy="median")),
+            ("sc", StandardScaler()),
+        ]), num_cols),
+        ("cat", Pipeline([
+            ("imp", SimpleImputer(strategy="most_frequent")),
+            ("ohe", OneHotEncoder(handle_unknown="ignore")),
+        ]), cat_cols),
+    ])
 
 # Train Random Forest
 rf_pipe = Pipeline([
-    ("prep", preprocessor),
+    ("prep", create_preprocessor()),
     ("clf", RandomForestClassifier(
         n_estimators=100,
         random_state=RANDOM_STATE,
@@ -67,9 +69,12 @@ rf_pipe.fit(X_train, y_train)
 rf_pred = rf_pipe.predict(X_test)
 rf_prob = rf_pipe.predict_proba(X_test)[:, 1]
 
+# Change 5: save the trained Random Forest pipeline to disk so it can be reused without retraining
+joblib.dump(rf_pipe, "cdk_ml_nids_rf.joblib")
+
 # Train Logistic Regression baseline
 lr_pipe = Pipeline([
-    ("prep", preprocessor),
+    ("prep", create_preprocessor()),
     ("clf", LogisticRegression(
         max_iter=1000,
         random_state=RANDOM_STATE,
